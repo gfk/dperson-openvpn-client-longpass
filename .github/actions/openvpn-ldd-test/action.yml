@@ -1,5 +1,8 @@
 ---
 name: Verify OpenVPN library linkage (portable ldd)
+description: >-
+  Lists the libraries the image's OpenVPN binary links against (ldd, or the
+  musl loader on Alpine) and fails if a required one is missing.
 inputs:
   image:
     description: Docker image reference to test

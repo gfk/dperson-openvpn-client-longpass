@@ -34,6 +34,7 @@ jobs:
   keepalive:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       actions: write
     steps:
@@ -44,99 +45,86 @@ jobs:
 
   prepare:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
-      alpine_version: ${{ steps.out.outputs.alpine_version }}
-      base_digest_amd64: ${{ steps.out.outputs.base_digest_amd64 }}
-      base_digest_arm64: ${{ steps.out.outputs.base_digest_arm64 }}
-      apk_version: ${{ steps.out.outputs.apk_version }}
-      apk_full_version: ${{ steps.out.outputs.apk_full_version }}
-      primary: ${{ steps.out.outputs.primary }}
-      compat1: ${{ steps.out.outputs.compat1 }}
-      compat2: ${{ steps.out.outputs.compat2 }}
-      latest: ${{ steps.out.outputs.latest }}
-      should_build: ${{ steps.out.outputs.should_build }}
+      alpine_version: ${{ steps.detect.outputs.alpine_version }}
+      base_digests: ${{ steps.detect.outputs.base_digests }}
+      apk_version: ${{ steps.detect.outputs.apk_version }}
+      apk_full_version: ${{ steps.detect.outputs.apk_full_version }}
+      primary: ${{ steps.detect.outputs.primary }}
+      compat1: ${{ steps.detect.outputs.compat1 }}
+      compat2: ${{ steps.detect.outputs.compat2 }}
+      latest: ${{ steps.detect.outputs.latest }}
+      should_build: ${{ steps.decide.outputs.should_build }}
     steps:
-      - name: Detect Alpine version
-        id: alpine-version
+      - name: Detect versions and compose tags
+        id: detect
         run: |
           set -euo pipefail
-          ALPINE_VERSION=$(docker run --rm alpine:latest cat /etc/os-release | \
-            grep VERSION_ID | \
-            awk -F'=' ' { print $NF } ' | \
-            tr -d '[:space:]')
-          BASE_JSON=$(docker manifest inspect "alpine:${ALPINE_VERSION}")
-          BASE_DIGEST_AMD64=$(printf '%s' "$BASE_JSON" | python -c 'import json,sys; m=json.load(sys.stdin); print([d["digest"] for d in m["manifests"] if d["platform"]["architecture"]=="amd64"][0])')
-          BASE_DIGEST_ARM64=$(printf '%s' "$BASE_JSON" | python -c 'import json,sys; m=json.load(sys.stdin); print([d["digest"] for d in m["manifests"] if d["platform"]["architecture"]=="arm64"][0])')
-          echo "Alpine stable version: $ALPINE_VERSION (BASE_DIGEST_AMD64=$BASE_DIGEST_AMD64; BASE_DIGEST_ARM64=$BASE_DIGEST_ARM64)"
-          echo "alpine_version=$ALPINE_VERSION" >> "$GITHUB_OUTPUT"
-          echo "base_digest_amd64=$BASE_DIGEST_AMD64" >> "$GITHUB_OUTPUT"
-          echo "base_digest_arm64=$BASE_DIGEST_ARM64" >> "$GITHUB_OUTPUT"
-
-      - name: Extract openvpn version
-        id: openvpn-version
-        run: |
-          set -euo pipefail
-          # Full package version (2.7.10-r0) to pin the build; upstream version
-          # (2.7.10) for the tags.
-          FULL_VERSION=$(docker run --rm alpine:latest sh -ec 'apk update >/dev/null; apk policy openvpn' | awk '/^[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+:/ {sub(/:$/, "", $1); print $1; exit}')
+          ALPINE_VERSION=$(docker run --rm alpine:latest sh -c '. /etc/os-release && echo "$VERSION_ID"')
+          # Base image digest per architecture: {"amd64":"sha256:...","arm64":"sha256:..."}
+          BASE_DIGESTS=$(docker manifest inspect "alpine:$ALPINE_VERSION" | jq -c '
+            [.manifests[] | select(.platform.os == "linux" and (.platform.architecture == "amd64" or .platform.architecture == "arm64"))
+             | {(.platform.architecture): .digest}] | add')
+          # Full package version (2.7.10-r0) to pin the build; upstream
+          # version (2.7.10) for the tags.
+          FULL_VERSION=$(docker run --rm "alpine:$ALPINE_VERSION" sh -ec 'apk update >/dev/null; apk policy openvpn' |
+            awk '/^[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+:/ {sub(/:$/, "", $1); print $1; exit}')
           if [ -z "$FULL_VERSION" ]; then
-            echo "Failed to detect the openvpn package version from apk policy"; exit 1
+            echo "::error::Failed to detect the openvpn package version from apk policy"
+            exit 1
           fi
-          echo "Detected OpenVPN APK version: $FULL_VERSION"
-          echo "apk_full_version=$FULL_VERSION" >> "$GITHUB_OUTPUT"
-          echo "apk_version=${FULL_VERSION%-r*}" >> "$GITHUB_OUTPUT"
+          APK_VERSION=${FULL_VERSION%-r*}
+          IMG="$REGISTRY/$IMAGE_NAME"
+          echo "Alpine $ALPINE_VERSION, openvpn $FULL_VERSION, base image digests $BASE_DIGESTS"
+          {
+            echo "alpine_version=$ALPINE_VERSION"
+            echo "base_digests=$BASE_DIGESTS"
+            echo "apk_full_version=$FULL_VERSION"
+            echo "apk_version=$APK_VERSION"
+            echo "primary=$IMG:alpine-$ALPINE_VERSION-openvpn-$APK_VERSION"
+            echo "compat1=$IMG:$APK_VERSION-alpine-$ALPINE_VERSION"
+            echo "compat2=$IMG:$APK_VERSION"
+            echo "latest=$IMG:latest"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Compose tags
-        id: tags
+      - name: Decide whether to build
+        id: decide
+        env:
+          IMAGE: ${{ steps.detect.outputs.primary }}
+          BASE_DIGEST: ${{ fromJSON(steps.detect.outputs.base_digests).amd64 }}
         run: |
           set -euo pipefail
-          IMG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
-          ALPINE_VERSION="${{ steps.alpine-version.outputs.alpine_version }}"
-          APK_VERSION="${{ steps.openvpn-version.outputs.apk_version }}"
-          echo "primary=${IMG}:alpine-${ALPINE_VERSION}-openvpn-${APK_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "compat1=${IMG}:${APK_VERSION}-alpine-${ALPINE_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "compat2=${IMG}:${APK_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "latest=${IMG}:latest" >> "$GITHUB_OUTPUT"
+          build() {
+            echo "$1: building"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          [ "$GITHUB_EVENT_NAME" = schedule ] || build "Triggered by $GITHUB_EVENT_NAME"
+          # Read the label from the registry: no pull, and no dependency on the
+          # local image store.
+          PUBLISHED_BASE=$(docker buildx imagetools inspect "$IMAGE" \
+            --format '{{ index (index .Image "linux/amd64").Config.Labels "org.opencontainers.image.base.digest" }}') ||
+            build "$IMAGE is not published yet"
+          [ "$PUBLISHED_BASE" = "$BASE_DIGEST" ] || build "Base image changed ($PUBLISHED_BASE -> $BASE_DIGEST)"
+          echo "$IMAGE is up to date: skipping the build"
+          echo "should_build=false" >> "$GITHUB_OUTPUT"
 
-      - name: Decide build/push
-        id: out
-        run: |
-          set -euo pipefail
-          echo "alpine_version=${{ steps.alpine-version.outputs.alpine_version }}" >> "$GITHUB_OUTPUT"
-          echo "apk_version=${{ steps.openvpn-version.outputs.apk_version }}" >> "$GITHUB_OUTPUT"
-          echo "apk_full_version=${{ steps.openvpn-version.outputs.apk_full_version }}" >> "$GITHUB_OUTPUT"
-          echo "primary=${{ steps.tags.outputs.primary }}"   >> "$GITHUB_OUTPUT"
-          echo "compat1=${{ steps.tags.outputs.compat1 }}"   >> "$GITHUB_OUTPUT"
-          echo "compat2=${{ steps.tags.outputs.compat2 }}"   >> "$GITHUB_OUTPUT"
-          echo "latest=${{ steps.tags.outputs.latest }}"     >> "$GITHUB_OUTPUT"
-          echo "base_digest_amd64=${{ steps.alpine-version.outputs.base_digest_amd64 }}" >> "$GITHUB_OUTPUT"
-          echo "base_digest_arm64=${{ steps.alpine-version.outputs.base_digest_arm64 }}" >> "$GITHUB_OUTPUT"
-
-          IMAGE="${{ steps.tags.outputs.primary }}"
-          BASE_DIGEST="${{ steps.alpine-version.outputs.base_digest_amd64 }}"
-
-          if docker pull "$IMAGE" >/dev/null 2>&1; then
-            DIGEST=$(docker image inspect "$IMAGE" --format '{{ index .RepoDigests 0 }}' 2>/dev/null || true)
-            REMOTE_BASE=""
-            if [ -n "$DIGEST" ]; then
-              REMOTE_BASE=$(docker image inspect "$DIGEST" --format '{{ index .Config.Labels "org.opencontainers.image.base.digest" }}' 2>/dev/null || true)
-            fi
-            echo "Image already exists, digest: $REMOTE_BASE"
-          else
-            echo "Image does not exist"
-            REMOTE_BASE=""
-          fi
-
-          if [ "${{ github.event_name }}" != "schedule" ] || { [ -z "$REMOTE_BASE" ] || [ "$REMOTE_BASE" != "$BASE_DIGEST" ] && [ "${{ github.ref }}" = "refs/heads/master" ]; }; then
-            echo "should_build=true"  >> "$GITHUB_OUTPUT"
-          else
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  build-amd64:
+  build:
+    name: build (${{ matrix.arch }})
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
-    runs-on: ubuntu-24.04
+    strategy:
+      # Let the other architecture finish, to see whether a failure is arch-specific.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm   # Hosted ARM64 runner
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
@@ -146,23 +134,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build (amd64)
+      - name: Build
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile.alpine
-          platforms: linux/amd64
+          platforms: linux/${{ matrix.arch }}
           push: false
           load: true
           build-args: |
             ALPINE_VERSION=${{ needs.prepare.outputs.alpine_version }}
             OPENVPN_VERSION=${{ needs.prepare.outputs.apk_full_version }}
-            BASE_DIGEST=${{ needs.prepare.outputs.base_digest_amd64 }}
+            BASE_DIGEST=${{ fromJSON(needs.prepare.outputs.base_digests)[matrix.arch] }}
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:alpine-${{ needs.prepare.outputs.alpine_version }}-openvpn-${{ needs.prepare.outputs.apk_version }}-amd64
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-alpine-${{ needs.prepare.outputs.alpine_version }}-amd64
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-amd64
+            ${{ needs.prepare.outputs.primary }}-${{ matrix.arch }}
+            ${{ needs.prepare.outputs.compat1 }}-${{ matrix.arch }}
+            ${{ needs.prepare.outputs.compat2 }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.version=${{ needs.prepare.outputs.apk_full_version }}
             org.opencontainers.image.base.name=alpine:${{ needs.prepare.outputs.alpine_version }}
@@ -170,12 +158,12 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Test OpenVPN version (amd64)
+      - name: OpenVPN build features test
         uses: ./.github/actions/openvpn-version-test
         with:
           image: ${{ steps.build.outputs.imageid }}
 
-      - name: OpenVPN library linkage (ldd) test (amd64)
+      - name: OpenVPN library linkage (ldd) test
         uses: ./.github/actions/openvpn-ldd-test
         with:
           image: ${{ steps.build.outputs.imageid }}
@@ -186,113 +174,28 @@ jobs:
             liblzo2.so.2
             libcap-ng.so.0
 
-      - name: Long-password end-to-end test (amd64)
+      - name: Long-password end-to-end test
         uses: ./.github/actions/openvpn-longpass-test
         with:
           image: ${{ steps.build.outputs.imageid }}
 
-      - name: Push image (amd64)
+      - name: Push image
+        env:
+          ARCH: ${{ matrix.arch }}
+          PRIMARY: ${{ needs.prepare.outputs.primary }}
+          COMPAT1: ${{ needs.prepare.outputs.compat1 }}
+          COMPAT2: ${{ needs.prepare.outputs.compat2 }}
         run: |
-          docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:alpine-${{ needs.prepare.outputs.alpine_version }}-openvpn-${{ needs.prepare.outputs.apk_version }}-amd64
-          docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-alpine-${{ needs.prepare.outputs.alpine_version }}-amd64
-          docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-amd64
-
-  build-arm64:
-    needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
-    runs-on: ubuntu-24.04-arm   # Hosted ARM64 runner
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build (arm64)
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: ./Dockerfile.alpine
-          platforms: linux/arm64
-          push: false
-          load: true
-          build-args: |
-            ALPINE_VERSION=${{ needs.prepare.outputs.alpine_version }}
-            OPENVPN_VERSION=${{ needs.prepare.outputs.apk_full_version }}
-            BASE_DIGEST=${{ needs.prepare.outputs.base_digest_arm64 }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:alpine-${{ needs.prepare.outputs.alpine_version }}-openvpn-${{ needs.prepare.outputs.apk_version }}-arm64
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-alpine-${{ needs.prepare.outputs.alpine_version }}-arm64
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-arm64
-          labels: |
-            org.opencontainers.image.version=${{ needs.prepare.outputs.apk_full_version }}
-            org.opencontainers.image.base.name=alpine:${{ needs.prepare.outputs.alpine_version }}
-            org.opencontainers.image.ref.name=openvpn=${{ needs.prepare.outputs.apk_full_version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Test OpenVPN version (arm64)
-        uses: ./.github/actions/openvpn-version-test
-        with:
-          image: ${{ steps.build.outputs.imageid }}
-
-      - name: OpenVPN library linkage (ldd) test (arm64)
-        uses: ./.github/actions/openvpn-ldd-test
-        with:
-          image: ${{ steps.build.outputs.imageid }}
-          required_libs: |
-            libssl.so.3
-            libcrypto.so.3
-            liblz4.so.1
-            liblzo2.so.2
-            libcap-ng.so.0
-
-      - name: Long-password end-to-end test (arm64)
-        uses: ./.github/actions/openvpn-longpass-test
-        with:
-          image: ${{ steps.build.outputs.imageid }}
-
-      - name: Push image (arm64)
-        run: |
-          docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:alpine-${{ needs.prepare.outputs.alpine_version }}-openvpn-${{ needs.prepare.outputs.apk_version }}-arm64
-          docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-alpine-${{ needs.prepare.outputs.alpine_version }}-arm64
-          docker push ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-arm64
-
-  # Optional: keep a slow QEMU build for arm/v7 (Raspberry Pi OS 32-bit)
-  # build-armv7:
-  #   needs: prepare
-  #   if: needs.prepare.outputs.should_build == 'true'
-  #   runs-on: ubuntu-24.04
-  #   steps:
-  #     - uses: actions/checkout@v7
-  #     - uses: docker/setup-qemu-action@v4
-  #     - uses: docker/setup-buildx-action@v4
-  #     - uses: docker/login-action@v4
-  #       with:
-  #         registry: ${{ env.REGISTRY }}
-  #         username: ${{ github.actor }}
-  #         password: ${{ secrets.GITHUB_TOKEN }}
-  #     - name: Build & push (arm/v7)
-  #       uses: docker/build-push-action@v7
-  #       with:
-  #         context: .
-  #         platforms: linux/arm/v7
-  #         push: true
-  #         build-args: |
-  #          ALPINE_VERSION=${{ needs.prepare.outputs.alpine_version }}
-  #          ALPINE_BRANCH="${{ needs.prepare.outputs.alpine_version }}-stable"
-  #         tags: |
-  #            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:alpine-${{ needs.prepare.outputs.alpine_version }}-openvpn-${{ needs.prepare.outputs.apk_version }}-armv7
-  #            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-alpine-${{ needs.prepare.outputs.alpine_version }}-armv7
-  #            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-armv7
+          set -euo pipefail
+          for tag in "$PRIMARY" "$COMPAT1" "$COMPAT2"; do
+            docker push "$tag-$ARCH"
+          done
 
   manifest:
-    needs: [prepare, build-amd64, build-arm64]  # add build-armv7 if you enable it
+    needs: [prepare, build]
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: docker/login-action@v4
         with:
@@ -301,27 +204,16 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create multi-arch manifests
+        env:
+          PRIMARY: ${{ needs.prepare.outputs.primary }}
+          COMPAT1: ${{ needs.prepare.outputs.compat1 }}
+          COMPAT2: ${{ needs.prepare.outputs.compat2 }}
+          LATEST: ${{ needs.prepare.outputs.latest }}
         run: |
           set -eux
-          IMG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
-          ALPINE_VERSION=${{ needs.prepare.outputs.alpine_version }}
-          APK_VER='${{ needs.prepare.outputs.apk_version }}'
-
-          SRC_AMD64="$IMG:alpine-$ALPINE_VERSION-openvpn-$APK_VER-amd64"
-          SRC_ARM64="$IMG:alpine-$ALPINE_VERSION-openvpn-$APK_VER-arm64"
-          # If you add armv7, include it here:
-          # SRC_ARMV7="$IMG:alpine-$ALPINE_VERSION-openvpn-$APK_VER-armv7"
-
-          # primary, compat1, compat2
-          docker buildx imagetools create \
-            -t "$IMG:alpine-$ALPINE_VERSION-openvpn-$APK_VER" \
-            -t "$IMG:$APK_VER-alpine-$ALPINE_VERSION" \
-            -t "$IMG:$APK_VER" \
-            "$SRC_AMD64" "$SRC_ARM64"
-
+          TAGS=(-t "$PRIMARY" -t "$COMPAT1" -t "$COMPAT2")
           # latest only on default branch (master)
-          if [ "${{ github.ref }}" = "refs/heads/master" ]; then
-            docker buildx imagetools create \
-              -t "$IMG:latest" \
-              "$SRC_AMD64" "$SRC_ARM64"
+          if [ "$GITHUB_REF" = refs/heads/master ]; then
+            TAGS+=(-t "$LATEST")
           fi
+          docker buildx imagetools create "${TAGS[@]}" "$PRIMARY-amd64" "$PRIMARY-arm64"
