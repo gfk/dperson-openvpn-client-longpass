@@ -30,6 +30,11 @@ RUN adduser -D -h /home/builder builder \
 
 USER builder
 WORKDIR /home/builder
+# abuild >= 3.18 (Alpine 3.25) moved its defaults to XDG dirs: keys/config from
+# ~/.abuild to ~/.config/abuild, built packages from ~/packages to
+# ~/.local/share/abuild. Pin both so the paths used below work on every release.
+ENV ABUILD_USERDIR=/home/builder/.abuild \
+    REPODEST=/home/builder/packages
 
 # aports for the branch matching the base image: ALPINE_BRANCH is derived from
 # /etc/os-release when unset, so it follows whatever alpine:latest resolves to.
