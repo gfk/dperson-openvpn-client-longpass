@@ -1,0 +1,25 @@
+---
+name: OpenVPN long-password end-to-end test
+description: >-
+  Connects an OpenVPN client (through the image's openvpn.sh) to an OpenVPN
+  server, both running the image, with a password of the given length, and
+  checks that the server received it intact. See test.sh.
+inputs:
+  image:
+    description: Docker image reference to test
+    required: true
+  length:
+    # About 1,630 characters fit with test.sh's 13-character username
+    # (measured December 2026); 1500 leaves a margin, so that a small change
+    # upstream does not block a security rebuild.
+    description: Password length, in characters
+    required: false
+    default: "1500"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        LENGTH: ${{ inputs.length }}
+      run: bash "$GITHUB_ACTION_PATH/test.sh" "$IMAGE" "$LENGTH"

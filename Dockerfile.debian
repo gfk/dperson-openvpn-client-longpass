@@ -1,78 +1,22 @@
 # syntax=docker/dockerfile:1.7
-
-# Use a dedicated arg for FROM, to avoid scope collisions.
-# "stable" is an alias that always points at the current Debian release, so this
-# default cannot go stale. CI resolves the real codename from debian:stable-slim
-# and passes it explicitly; override it to build against a specific release.
+# Debian's own openvpn package, unmodified: it is built with PKCS#11 support,
+# which raises OpenVPN's username/password limit from 128 to 4096 bytes (see
+# "Password length" in the README).
+#
+# "stable" is an alias that always points at the current Debian release, so
+# this default cannot go stale. CI resolves the real codename and the openvpn
+# package version (e.g. 2.6.14-1+deb13u3) and passes both, so an image always
+# contains the version its tags name.
 ARG BASE_SUITE=stable
-ARG BASE_DIGEST
 
-# ---------- build (Debian packaging on ${BASE_SUITE}) ----------
-FROM debian:${BASE_SUITE}-slim AS build
-ARG BASE_SUITE
-ENV DEBIAN_FRONTEND=noninteractive DEB_BUILD_OPTIONS="nodoc nocheck" \
-    DEBIAN_SUITE=${BASE_SUITE}
-
-# configure deb-src and security/updates repositories, then install tools
-RUN set -eux; cat >/etc/apt/sources.list <<EOF
-deb http://deb.debian.org/debian ${DEBIAN_SUITE} main
-deb-src http://deb.debian.org/debian ${DEBIAN_SUITE} main
-deb http://security.debian.org/debian-security ${DEBIAN_SUITE}-security main
-deb-src http://security.debian.org/debian-security ${DEBIAN_SUITE}-security main
-deb http://deb.debian.org/debian ${DEBIAN_SUITE}-updates main
-deb-src http://deb.debian.org/debian ${DEBIAN_SUITE}-updates main
-EOF
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        devscripts dpkg-dev quilt ca-certificates wget gnupg build-essential \
-    && apt-get -y build-dep openvpn
-
-WORKDIR /src
-RUN apt-get update && apt-get source openvpn
-
-# Patch: bump USER_PASS_LEN for very long creds
-RUN set -eux; \
-    cd /src/openvpn-[0-9]*; \
-    export QUILT_PATCHES=debian/patches && \
-    quilt new long-passlen.patch && \
-    quilt add src/openvpn/misc.h && \
-    sed -i 's/#define USER_PASS_LEN 128/#define USER_PASS_LEN (1 << 17)/' src/openvpn/misc.h && \
-    quilt refresh && \
-    quilt new version-suffix.patch && \
-    quilt add version.m4 && \
-    sed -i '/define(\[PRODUCT_VERSION_PATCH\]/ s/])/-longpass1])/' version.m4 && \
-    quilt refresh
-
-# set maintainer info for dch
-ENV DEBFULLNAME="Guillaume Filion" \
-    DEBEMAIL="guillaume@filion.org" \
-    DEBCHANGE_EDITOR="/bin/true"
-
-# bump version: 2.6.14-1 → 2.6.14-1+longpass1
-RUN set -eux; \
-    cd /src/openvpn-[0-9]*; \
-    dch -l +longpass1 -D ${DEBIAN_SUITE} -u low "Increase USER_PASS_LEN to support >128-char passwords."; \
-    dpkg-parsechangelog -S Version | grep -q '+longpass1'
-
-# Build unsigned binaries (binary packages only)
-RUN set -eux; \
-    cd /src/openvpn-[0-9]*; \
-    dpkg-buildpackage -us -uc -b
-
-# ---------- runtime (${BASE_SUITE}, dperson UX) ----------
 FROM debian:${BASE_SUITE}-slim
 
-ARG BASE_SUITE
+# Empty = the version the release currently ships.
+ARG OPENVPN_VERSION=
 ARG BASE_DIGEST
 LABEL maintainer="Guillaume Filion <guillaume@filion.org>" \
       org.opencontainers.image.base.digest=$BASE_DIGEST
-ENV DEBIAN_FRONTEND=noninteractive DEBIAN_SUITE=${BASE_SUITE}
-
-# enable security and updates repositories
-RUN set -eux; cat >/etc/apt/sources.list <<EOF
-deb http://deb.debian.org/debian ${DEBIAN_SUITE} main
-deb http://security.debian.org/debian-security ${DEBIAN_SUITE}-security main
-deb http://deb.debian.org/debian ${DEBIAN_SUITE}-updates main
-EOF
+ENV DEBIAN_FRONTEND=noninteractive
 
 # dperson script expects a 'vpn' group; also silence FIB-table noise
 RUN groupadd -r vpn \
@@ -83,17 +27,15 @@ RUN groupadd -r vpn \
   && grep -Eq '^[[:space:]]*200[[:space:]]+vpn$' /etc/iproute2/rt_tables 2>/dev/null \
      || printf '200 vpn\n' >> /etc/iproute2/rt_tables
 
-# Bring in the custom package and install everything in one layer
-COPY --from=build /src/openvpn_*_*.deb /tmp/
-
+# The base image already enables the -security and -updates suites
+# (/etc/apt/sources.list.d/debian.sources), so security fixes are installed.
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
       bash curl ca-certificates iproute2 iptables tzdata tini \
       procps psmisc \
-      /tmp/openvpn_*_*.deb \
+      "openvpn${OPENVPN_VERSION:+=$OPENVPN_VERSION}" \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* /tmp/openvpn_*_*.deb /var/tmp/*
+    && rm -rf /var/lib/apt/lists/* /var/tmp/*
 
 COPY --chmod=0755 openvpn.sh /openvpn.sh
 WORKDIR /vpn
 ENTRYPOINT ["/usr/bin/tini","--","/openvpn.sh"]
-

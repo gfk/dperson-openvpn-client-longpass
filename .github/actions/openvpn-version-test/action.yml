@@ -1,24 +1,34 @@
 ---
-name: Verify OpenVPN version suffix
+name: Verify OpenVPN build features
+description: >-
+  Prints the image's "openvpn --version" banner and fails unless it contains
+  the expected text. The default, [PKCS11], is what sets OpenVPN's
+  username/password limit to 4096 bytes instead of 128: a build without it
+  would silently bring the 127-character limit back.
 inputs:
   image:
     description: Docker image reference to test
     required: true
-  suffix:
-    description: Expected suffix in OpenVPN version
+  expect:
+    description: Text that must appear in the version banner (fixed string)
     required: false
-    default: longpass1
+    default: "[PKCS11]"
 runs:
   using: composite
   steps:
     - shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        EXPECT: ${{ inputs.expect }}
       run: |
         set -euo pipefail
-        docker run --pull=never --rm \
-          --env SUFFIX="${{ inputs.suffix }}" \
-          --entrypoint sh "${{ inputs.image }}" -c '
+        docker run --pull=never --rm --env EXPECT \
+          --entrypoint sh "$IMAGE" -c '
             set -e
-            openvpn --version > /tmp/version 2>&1
+            openvpn --version > /tmp/version 2>&1 || true
             head -n1 /tmp/version
-            grep -q "$SUFFIX" /tmp/version
+            grep -qF -- "$EXPECT" /tmp/version || {
+              echo "openvpn --version does not contain: $EXPECT" >&2
+              exit 1
+            }
           '
