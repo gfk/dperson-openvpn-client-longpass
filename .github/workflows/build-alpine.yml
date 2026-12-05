@@ -3,14 +3,6 @@ name: build-alpine
 
 on:
   workflow_dispatch:
-    inputs:
-      aports_ref:
-        description: >-
-          aports commit SHA to pin the openvpn APKBUILD to.
-          Leave blank to build the tip of the Alpine stable branch.
-        required: false
-        type: string
-        default: ""
   push:
     branches:
       - master
@@ -54,11 +46,10 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       alpine_version: ${{ steps.out.outputs.alpine_version }}
-      alpine_branch: ${{ steps.out.outputs.alpine_branch }}
-      aports_ref: ${{ steps.out.outputs.aports_ref }}
       base_digest_amd64: ${{ steps.out.outputs.base_digest_amd64 }}
       base_digest_arm64: ${{ steps.out.outputs.base_digest_arm64 }}
       apk_version: ${{ steps.out.outputs.apk_version }}
+      apk_full_version: ${{ steps.out.outputs.apk_full_version }}
       primary: ${{ steps.out.outputs.primary }}
       compat1: ${{ steps.out.outputs.compat1 }}
       compat2: ${{ steps.out.outputs.compat2 }}
@@ -81,23 +72,19 @@ jobs:
           echo "base_digest_amd64=$BASE_DIGEST_AMD64" >> "$GITHUB_OUTPUT"
           echo "base_digest_arm64=$BASE_DIGEST_ARM64" >> "$GITHUB_OUTPUT"
 
-      - name: Compute Alpine branch (major.minor-stable)
-        id: alpine-branch
-        run: |
-          set -euo pipefail
-          ALPINE_VERSION="${{ steps.alpine-version.outputs.alpine_version }}"
-          # Extract major.minor regardless of having a patch part
-          ALPINE_BRANCH="$(printf '%s\n' "$ALPINE_VERSION" | sed -E 's/^([0-9]+)\.([0-9]+).*/\1.\2/')-stable"
-          echo "Derived branch: $ALPINE_BRANCH"
-          echo "alpine_branch=$ALPINE_BRANCH" >> "$GITHUB_OUTPUT"
-
       - name: Extract openvpn version
         id: openvpn-version
         run: |
           set -euo pipefail
-          OPENVPN_VERSION=$(docker run --rm alpine:latest sh -ec 'apk update >/dev/null; apk policy openvpn' | awk '/^[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+:/ {print $1; exit}' | cut -d- -f1)
-          echo "Detected OpenVPN APK version: $OPENVPN_VERSION"
-          echo "apk_version=$OPENVPN_VERSION" >> "$GITHUB_OUTPUT"
+          # Full package version (2.7.10-r0) to pin the build; upstream version
+          # (2.7.10) for the tags.
+          FULL_VERSION=$(docker run --rm alpine:latest sh -ec 'apk update >/dev/null; apk policy openvpn' | awk '/^[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+:/ {sub(/:$/, "", $1); print $1; exit}')
+          if [ -z "$FULL_VERSION" ]; then
+            echo "Failed to detect the openvpn package version from apk policy"; exit 1
+          fi
+          echo "Detected OpenVPN APK version: $FULL_VERSION"
+          echo "apk_full_version=$FULL_VERSION" >> "$GITHUB_OUTPUT"
+          echo "apk_version=${FULL_VERSION%-r*}" >> "$GITHUB_OUTPUT"
 
       - name: Compose tags
         id: tags
@@ -113,23 +100,11 @@ jobs:
 
       - name: Decide build/push
         id: out
-        env:
-          # Only set on workflow_dispatch; empty everywhere else, which builds
-          # the branch tip. Read through env so the value never lands in the
-          # script body.
-          APORTS_REF: ${{ inputs.aports_ref }}
         run: |
           set -euo pipefail
-          case "$APORTS_REF" in
-            "") ;;
-            *[!0-9a-fA-F]*|?|??|???|????|?????|??????)
-              echo "::error::aports_ref must be a commit SHA (>= 7 hex chars), got '$APORTS_REF'"
-              exit 1 ;;
-          esac
-          echo "aports_ref=$APORTS_REF" >> "$GITHUB_OUTPUT"
           echo "alpine_version=${{ steps.alpine-version.outputs.alpine_version }}" >> "$GITHUB_OUTPUT"
-          echo "alpine_branch=${{ steps.alpine-branch.outputs.alpine_branch }}"    >> "$GITHUB_OUTPUT"
           echo "apk_version=${{ steps.openvpn-version.outputs.apk_version }}" >> "$GITHUB_OUTPUT"
+          echo "apk_full_version=${{ steps.openvpn-version.outputs.apk_full_version }}" >> "$GITHUB_OUTPUT"
           echo "primary=${{ steps.tags.outputs.primary }}"   >> "$GITHUB_OUTPUT"
           echo "compat1=${{ steps.tags.outputs.compat1 }}"   >> "$GITHUB_OUTPUT"
           echo "compat2=${{ steps.tags.outputs.compat2 }}"   >> "$GITHUB_OUTPUT"
@@ -182,17 +157,16 @@ jobs:
           load: true
           build-args: |
             ALPINE_VERSION=${{ needs.prepare.outputs.alpine_version }}
-            ALPINE_BRANCH=${{ needs.prepare.outputs.alpine_branch }}
-            APORTS_REF=${{ needs.prepare.outputs.aports_ref }}
+            OPENVPN_VERSION=${{ needs.prepare.outputs.apk_full_version }}
             BASE_DIGEST=${{ needs.prepare.outputs.base_digest_amd64 }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:alpine-${{ needs.prepare.outputs.alpine_version }}-openvpn-${{ needs.prepare.outputs.apk_version }}-amd64
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-alpine-${{ needs.prepare.outputs.alpine_version }}-amd64
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-amd64
           labels: |
-            org.opencontainers.image.version=${{ needs.prepare.outputs.apk_version }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.apk_full_version }}
             org.opencontainers.image.base.name=alpine:${{ needs.prepare.outputs.alpine_version }}
-            org.opencontainers.image.ref.name=openvpn=${{ needs.prepare.outputs.apk_version }}
+            org.opencontainers.image.ref.name=openvpn=${{ needs.prepare.outputs.apk_full_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -211,6 +185,11 @@ jobs:
             liblz4.so.1
             liblzo2.so.2
             libcap-ng.so.0
+
+      - name: Long-password end-to-end test (amd64)
+        uses: ./.github/actions/openvpn-longpass-test
+        with:
+          image: ${{ steps.build.outputs.imageid }}
 
       - name: Push image (amd64)
         run: |
@@ -242,17 +221,16 @@ jobs:
           load: true
           build-args: |
             ALPINE_VERSION=${{ needs.prepare.outputs.alpine_version }}
-            ALPINE_BRANCH=${{ needs.prepare.outputs.alpine_branch }}
-            APORTS_REF=${{ needs.prepare.outputs.aports_ref }}
+            OPENVPN_VERSION=${{ needs.prepare.outputs.apk_full_version }}
             BASE_DIGEST=${{ needs.prepare.outputs.base_digest_arm64 }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:alpine-${{ needs.prepare.outputs.alpine_version }}-openvpn-${{ needs.prepare.outputs.apk_version }}-arm64
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-alpine-${{ needs.prepare.outputs.alpine_version }}-arm64
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.prepare.outputs.apk_version }}-arm64
           labels: |
-            org.opencontainers.image.version=${{ needs.prepare.outputs.apk_version }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.apk_full_version }}
             org.opencontainers.image.base.name=alpine:${{ needs.prepare.outputs.alpine_version }}
-            org.opencontainers.image.ref.name=openvpn=${{ needs.prepare.outputs.apk_version }}
+            org.opencontainers.image.ref.name=openvpn=${{ needs.prepare.outputs.apk_full_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -271,6 +249,11 @@ jobs:
             liblz4.so.1
             liblzo2.so.2
             libcap-ng.so.0
+
+      - name: Long-password end-to-end test (arm64)
+        uses: ./.github/actions/openvpn-longpass-test
+        with:
+          image: ${{ steps.build.outputs.imageid }}
 
       - name: Push image (arm64)
         run: |

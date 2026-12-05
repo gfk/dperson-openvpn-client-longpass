@@ -1,0 +1,19 @@
+# Minimal OpenSSL config for the throwaway test PKI made by test.sh.
+# Self-contained so the result does not depend on the runner's openssl.cnf.
+[req]
+distinguished_name = dn
+
+[dn]
+
+[ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+
+# What the client's "remote-cert-tls server" checks for.
+[server]
+basicConstraints = CA:FALSE
+keyUsage = critical, digitalSignature, keyAgreement
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid

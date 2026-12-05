@@ -1,27 +1,30 @@
 
 # dperson-openvpn-client-longpass
 
-Drop-in replacement for [`dperson/openvpn-client`](https://github.com/dperson/openvpn-client) that accepts **username/passwords >128 chars**.  
-Built from either Debian’s or Alpine’s OpenVPN sources with a tiny patch that bumps `USER_PASS_LEN`, packaged as `.deb` or direct Alpine build, and run with the original `openvpn.sh` UX.
+Drop-in replacement for [`dperson/openvpn-client`](https://github.com/dperson/openvpn-client) that accepts **usernames/passwords longer than 127 characters**, up to about 1,600 (see [Password length](#password-length)).  
+Runs Alpine’s or Debian’s own OpenVPN package, which already accepts long passwords, with the original `openvpn.sh` UX, and is rebuilt every night that a security update is available.
 
 ### Why would I need this?
 
-You might need passwords longer than 128 characters if you’re using a VPN provider or identity system that relies on **JWT tokens** (from SAML or OIDC logins) instead of static credentials.  
-Well-known cases include:
+You might need passwords longer than 127 characters if you’re using a VPN provider or identity system that relies on **tokens** (often JWTs from SAML or OIDC logins) instead of static credentials.  
+Cases include:
 
-- **AWS Client VPN** – SAML/OIDC identity federation returns long JWTs  
+- [**1NCE IoT VPN service**](https://help.1nce.com/dev-hub/docs/vpn-service-features-limitations#vpn-client-password-length) – issues JWTs as client credentials (confirmed to work with this image)  
 - **Microsoft Azure VPN (OpenVPN protocol)** – Azure AD tokens often exceed 127 chars  
 - **Google Cloud integrations** with OpenVPN through OIDC/IAP  
-- [**1NCE IoT VPN service**](https://help.1nce.com/dev-hub/docs/vpn-service-features-limitations#vpn-client-password-length) – issues JWTs as client credentials  
 - **Okta, Auth0, Keycloak, ADFS, PingIdentity, etc.** when hooked into OpenVPN  
 - **OpenVPN Access Server** configured with SAML/OIDC (e.g. Google Workspace, Azure AD)  
 - **Enterprise VPNs** that integrate with external IdPs
 
-If your provider is giving you an `AUTH_FAILED` and your credentials look like a long block of base64 or JWT (`eyJhbGciOi...`), you’re very likely hitting the stock OpenVPN 127-char limit.
+This image only lifts the limit on the client side: the token must also fit in about 1,600 characters, and your provider’s server must accept a password that long. Except for 1NCE, the cases above haven’t been tested with this image.
+
+**AWS Client VPN with SAML federation won’t work:** it sends the whole SAML response, several kilobytes long, as the password, and AWS’s own client carries it with a modified OpenVPN protocol. No stock OpenVPN client can connect that way, this one included.
+
+If your provider is giving you an `AUTH_FAILED` and your credentials look like a long block of base64 or JWT (`eyJhbGciOi...`), you’re very likely hitting the 127-character limit of older OpenVPN builds such as `dperson/openvpn-client`’s.
 
 ### Nightly build if there's an upgrade from upstream
 
-Every night, a Github action (based on [`utkuozdemir/dperson-openvpn-client`](https://github.com/utkuozdemir/dperson-openvpn-client)) **checks if there's a new version of `openvpn` or the base image**, if so, it builds a new image with the latest versions. This ensures that we're always up to date and **avoid any known security vulnerabilities** without any manual intervention.
+Every night, a Github action (based on [`utkuozdemir/dperson-openvpn-client`](https://github.com/utkuozdemir/dperson-openvpn-client)) **checks for a new base image, a new `openvpn` version, or an update to any other package in the image**. If there is one, it builds a new image with the latest versions, tests it, and publishes it. This ensures that we're always up to date and **avoid any known security vulnerabilities** without any manual intervention.
 A nightly rebuild can only ship what the distribution has already published, though — the [July 2026 case study](#case-study-debian-vs-alpine-security-response-july-2026) shows what that looks like when a distribution is slow.
 
 ---
@@ -32,13 +35,13 @@ We now publish **two flavors** of this image:
 
 - **Alpine-based (~19MB)**  
   `ghcr.io/gfk/dperson-openvpn-client-longpass-alpine:latest`  
-  Built from [Alpine’s OpenVPN package sources](https://pkgs.alpinelinux.org/package/v3.24/main/x86_64/openvpn).  
+  Runs [Alpine’s `openvpn` package](https://pkgs.alpinelinux.org/packages?name=openvpn) from the current stable release.  
   Best choice if you want a **smaller footprint** and faster startup, a more recent openvpn version, with a minimal busybox environment.  
   Be aware that Alpine security fixes can take noticeably longer to land than Debian’s — see the [July 2026 case study](#case-study-debian-vs-alpine-security-response-july-2026).
 
 - **Debian-based (~119MB)**  
   `ghcr.io/gfk/dperson-openvpn-client-longpass-debian:latest`  
-  Built from the [Debian OpenVPN source package](https://tracker.debian.org/pkg/openvpn).  
+  Runs [Debian’s `openvpn` package](https://tracker.debian.org/pkg/openvpn) from the current stable release, security updates included.  
   Best choice if you prefer Debian’s packaging, stability, [more frequent and systematic security updates](#case-study-debian-vs-alpine-security-response-july-2026), or want to modify the setup.
 
 Both versions behave identically from the user’s perspective — the only difference is the underlying base distribution and package source.
@@ -133,7 +136,7 @@ predictable, documented security maintenance is what you are optimizing for,
 
 ## Pulling from GitHub Container Registry (GHCR)
 
-Both images are compiled for **`amd64`** and **`arm64`**.
+Both images are built for **`amd64`** and **`arm64`**.
 
 Alpine:
 ```bash
@@ -164,11 +167,20 @@ Switch `...-debian:latest` to `...-alpine:latest` if you want the Alpine variant
 
 ---
 
-## What’s patched
+## Password length
 
-- **USER_PASS_LEN** limit increased from 128 to ~128KB.
-- OpenVPN includes version suffix: `longpass1` for identification.
-- No behavior changes except allowing long credentials.
+Nothing is patched: both images run their distribution’s OpenVPN package unchanged. Here’s what limits the length of a password.
+
+- **The client’s credential buffer: 4096 bytes when OpenVPN is built with PKCS#11 support, 128 otherwise.** That’s `USER_PASS_LEN` in OpenVPN’s `misc.h`. A build with PKCS#11 shows `[PKCS11]` in `openvpn --version`. Alpine’s package has it since Alpine 3.24, and so does Debian’s. Our build fails if either one ever drops it.
+- **The control channel: about 1,600 characters, the real limit.** The client sends the username and password in a single control-channel message, along with key material, options and information about itself. That message must fit in 2048 bytes (`TLS_CHANNEL_BUF_SIZE` in `common.h`). With a default client config, the username and password together can be about 1,640 characters: in December 2026 we measured a 1,633-character password with a 13-character username, on both images. Options that send more information about the client, such as `push-peer-info` or `setenv UV_...`, lower that a little. Past the limit, the client logs `TLS Error: Key Method #2 write failed` and retries forever.
+- **Your provider’s server must accept it too.** For example, an OpenVPN server that hands credentials to its script with `auth-user-pass-verify ... via-file` rejects passwords of 512 characters or more.
+- **Going further takes protocol changes on both ends**, which no client image can make on its own. That’s why AWS Client VPN needs its own client for SAML.
+
+Every image is tested before it’s published. In CI, a client and a server, both running the new image, connect with a 1,500-character password, and the server checks that it arrived intact (see [`.github/actions/openvpn-longpass-test`](.github/actions/openvpn-longpass-test)).
+
+### Why `dperson/openvpn-client` stops at 127 characters
+
+`dperson/openvpn-client` runs OpenVPN 2.4.9 from Alpine 3.12, built without PKCS#11, so its buffer is 128 bytes: 127 characters plus the terminating null byte. The same goes for [`utkuozdemir/dperson-openvpn-client`](https://github.com/utkuozdemir/dperson-openvpn-client) images built on Alpine 3.23 or earlier. Earlier versions of this image patched `USER_PASS_LEN` for that reason, and marked OpenVPN’s version with a `-longpass1` suffix. Now that the stock packages accept long passwords, both are gone.
 
 ---
 
@@ -194,17 +206,23 @@ For Alpine, specify `Dockerfile.alpine`. For Debian, use `Dockerfile.debian`.
 
 ---
 
-## Verifying the patch
+## Verifying an image
 
-Check package version (Debian only):
-```bash
-docker run --rm ghcr.io/gfk/dperson-openvpn-client-longpass-debian:latest   bash -lc 'dpkg -s openvpn | grep ^Version'
-```
-
-Check OpenVPN version (both):
+Check that OpenVPN is built with PKCS#11 support: the first line must contain `[PKCS11]`.
 ```bash
 docker run --rm ghcr.io/gfk/dperson-openvpn-client-longpass-alpine:latest /usr/sbin/openvpn --version
 docker run --rm ghcr.io/gfk/dperson-openvpn-client-longpass-debian:latest /usr/sbin/openvpn --version
+```
+
+Check the package version, including Debian’s security-update suffix (`+debNNuN`):
+```bash
+docker run --rm --entrypoint apk ghcr.io/gfk/dperson-openvpn-client-longpass-alpine:latest   list -I openvpn
+docker run --rm ghcr.io/gfk/dperson-openvpn-client-longpass-debian:latest   bash -lc 'dpkg -s openvpn | grep ^Version'
+```
+
+Run the long-password test against any image (needs Linux, Docker and `openssl`):
+```bash
+bash .github/actions/openvpn-longpass-test/test.sh ghcr.io/gfk/dperson-openvpn-client-longpass-debian:latest 1500
 ```
 
 ---
