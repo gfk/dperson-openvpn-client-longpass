@@ -220,6 +220,11 @@ jobs:
         uses: ./.github/actions/openvpn-version-test
         with:
           image: ${{ steps.build.outputs.imageid }}
+
+      - name: OpenVPN library linkage (ldd) test (arm64)
+        uses: ./.github/actions/openvpn-ldd-test
+        with:
+          image: ${{ steps.build.outputs.imageid }}
           required_libs: |
             libssl.so.3
             libcrypto.so.3
@@ -227,11 +232,6 @@ jobs:
             liblzo2.so.2
             libcap-ng.so.0
             libpkcs11-helper.so.1
-
-      - name: OpenVPN library linkage (ldd) test (arm64)
-        uses: ./.github/actions/openvpn-ldd-test
-        with:
-          image: ${{ steps.build.outputs.imageid }}
 
       - name: Push image (arm64)
         run: |
